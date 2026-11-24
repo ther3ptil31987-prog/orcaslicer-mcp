@@ -1,6 +1,10 @@
 import json
+import types
 import os
+import sys
 import time
+
+import pytest
 
 import fake_orca
 from conftest import ROOT, call, mod
@@ -77,7 +81,8 @@ def test_put_config_applies_and_marks_modified(plugin):
     assert (status, body) == (200, {"applied": ["layer_height", "nozzle_temperature"], "errors": {}})
     _, st = call(plugin, "GET", "/api/v1/status")
     assert st["modified"]["print"] == ["layer_height"] and st["modified"]["filament"] == ["nozzle_temperature"]
-    assert any("Layer height 0.2 \u2192 0.28" in t for _, t in S.notifications)
+    # The panel lists the change, so no notification repeats it while the panel is open (the build's api_notify).
+    assert not any("AI changed" in t for _, t in S.notifications)
 
 
 def test_put_config_refuses_sensitive_and_applies_nothing(plugin):
@@ -227,6 +232,8 @@ def test_failed_thread_start_closes_the_socket(tmp_path, monkeypatch):
     cap = mod.McpCapability()
     cap.on_load()
     assert "PermissionError" in cap._error and cap._service is None
+    assert not S.notifications  # held during startup: OrcaSlicer's window may not exist yet
+    cap.get_config_ui()  # OrcaSlicer's first UI-thread call shows it
     assert any("could not start" in t for _, t in S.notifications)
     import socket
     s = socket.socket()
@@ -314,6 +321,7 @@ def test_a_host_without_a_needed_call_says_which_orcaslicer_is_needed(tmp_path):
         fake_orca.UI.run_blocking(cap.on_load)
         assert cap._service is None
         assert cap._error.startswith("needs OrcaSlicer 2.5.0 or later") and "orca.host.ui.create_dock_panel" in cap._error
+        fake_orca.UI.run_blocking(lambda: cap._ui_up("test"))  # held until OrcaSlicer's window is drawn
         assert any("needs OrcaSlicer 2.5.0 or later" in text for _lvl, text in S.notifications)
     finally:
         mod.orca.host.ui.create_dock_panel = saved
@@ -455,7 +463,7 @@ def test_the_connection_file_is_written_through_its_path(tmp_path, monkeypatch):
 def test_a_failed_connection_write_leaves_nothing_behind(tmp_path, monkeypatch):
     def refuse(*a, **k):
         raise PermissionError("refused by OrcaSlicer")
-    monkeypatch.setattr(mod.json, "dump", refuse)
+    monkeypatch.setattr(mod.os, "replace", refuse)
     import pytest
     with pytest.raises(PermissionError):
         mod.write_connection_file(str(tmp_path), 13130, "t" * 48)
@@ -486,6 +494,30 @@ def test_activated_inside_the_mcp_build_it_starts_nothing(tmp_path, monkeypatch)
         cap.on_unload()
 
 
+def test_notifications_from_on_load_wait_for_the_ui(tmp_path, monkeypatch):
+    """on_load runs while OrcaSlicer is still starting, before its main window exists. A notification posted then
+    crashed OrcaSlicer 2.5.1 at launch (null Plater in get_notification_manager), so the plugin holds them until
+    OrcaSlicer first calls it on the UI thread."""
+    storage = tmp_path / "orca_plugins" / "plugin_data" / "orcaslicer_mcp_plugin"
+    storage.mkdir(parents=True)
+    fake_orca.STATE.reset(storage=str(storage))
+    monkeypatch.setattr(mod.orca.host, "app_info", lambda: {"version": "2.5.1", "orca_mcp_version": "2.5.1-mcp.1"},
+                        raising=False)
+    cap = mod.McpCapability()
+    cap.on_load()
+    try:
+        assert fake_orca.STATE.notifications == []  # nothing reaches OrcaSlicer during startup
+        cap.on_lifecycle_event(types.SimpleNamespace(name="SliceStarted"), None)  # slicing worker: still held
+        assert fake_orca.STATE.notifications == []
+        cap.on_lifecycle_event(types.SimpleNamespace(name="NewProject"), None)  # UI thread: shown now, once
+        assert [t for _, t in fake_orca.STATE.notifications] == ["OrcaSlicer MCP: " + mod.IN_BUILD_TEXT]
+        cap.get_config_ui()
+        cap._notify("later")  # after the UI is up, notifications go straight through
+        assert [t for _, t in fake_orca.STATE.notifications][1:] == ["OrcaSlicer MCP: later"]
+    finally:
+        cap.on_unload()
+
+
 def test_inside_the_mcp_build_it_asks_for_no_permissions(monkeypatch):
     """The build has the connection built in and the plugin starts nothing there, so OrcaSlicer shows no permission
     prompt for it (seen on the real build 2026-11-11: it asked, then the plugin stood down)."""
@@ -507,8 +539,9 @@ def _no_tracebacks(monkeypatch):
 
 
 def test_a_client_that_drops_the_connection_is_no_error(plugin, monkeypatch):
-    """The AI app (or its connector) closing a kept-alive connection resets it, and the server's next read fails.
-    That must stay quiet: no traceback, and the server goes on answering."""
+    """The AI app (or its connector) giving up mid-request resets the connection, and the server's read fails. That
+    must stay quiet: no traceback, and the server goes on answering. (Each reply closes its connection since 0.2.5, so
+    the reset now comes while the request is still arriving.)"""
     import socket
     import struct
     used = _no_tracebacks(monkeypatch)
@@ -517,8 +550,8 @@ def test_a_client_that_drops_the_connection_is_no_error(plugin, monkeypatch):
     monkeypatch.setattr(plugin._service.server, "handle_error",
                         lambda req, addr: (errors.append(mod.sys.exc_info()[0]), orig(req, addr)))
     s = socket.create_connection(("127.0.0.1", plugin._service.port), timeout=5)
-    s.sendall(("GET /api/v1/status HTTP/1.1\r\nHost: x\r\nX-Api-Token: %s\r\n\r\n" % plugin._token).encode())
-    assert s.recv(64).startswith(b"HTTP/1.1 200")
+    s.sendall(("GET /api/v1/status HTTP/1.1\r\nHost: x\r\nX-Api-Token: %s\r\n" % plugin._token).encode())
+    time.sleep(0.3)  # the server is reading the headers; the blank line that ends them never comes
     s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     s.close()  # a reset, as when the app's process ends
     time.sleep(0.5)
@@ -537,3 +570,156 @@ def test_another_request_error_is_one_trace_line(plugin, monkeypatch, tmp_path):
     except ValueError:
         plugin._service.server.handle_error(None, ("127.0.0.1", 1))
     assert used == [] and "request failed: ValueError: boom" in log.read_text()
+
+
+def test_a_taken_port_at_launch_waits_for_the_window_before_saying_so(tmp_path):
+    """Issue #27, reproduced on stock OrcaSlicer 2.5.1: when on_load fails (here its port is taken), its "could not
+    start" notification used to reach OrcaSlicer before the main window existed and crashed it at launch. It now
+    waits until OrcaSlicer's Plater exists, even if a UI-thread call comes before the window does."""
+    import socket
+    fake_orca.STATE.reset(storage=str(tmp_path))
+    taken = socket.socket()
+    taken.bind(("127.0.0.1", 0))
+    taken.listen(1)
+    (tmp_path / "settings.json").write_text(json.dumps({"port": taken.getsockname()[1]}))
+    S.plater = None  # still on the splash screen: no main window yet
+    cap = mod.McpCapability()
+    try:
+        cap.on_load()
+        assert cap._service is None and cap._error.startswith("OSError")
+        cap.on_lifecycle_event(types.SimpleNamespace(name="PlateCreated"), None)  # a UI-thread call, no window yet
+        cap.get_config_ui()
+        assert S.notifications == [] and not S.crashed
+        S.plater, S.gl_ready = fake_orca.Plater(S.model), False  # the window exists, its 3D view isn't drawn yet
+        cap.on_lifecycle_event(types.SimpleNamespace(name="PresetSelected"), None)
+        assert S.notifications == []  # a notification shown now would never appear
+        S.gl_ready = True
+        cap.on_lifecycle_event(types.SimpleNamespace(name="DeviceDiscovered"), None)  # not a UI-thread event
+        assert S.notifications == []
+        cap.on_lifecycle_event(types.SimpleNamespace(name="PlateSelected"), None)
+        port = taken.getsockname()[1]  # in the build's words, with where to change it
+        assert [t for _, t in S.notifications] == ["OrcaSlicer MCP: " + mod.port_busy_text(port)]
+        assert not S.crashed
+        cap.on_lifecycle_event(types.SimpleNamespace(name="PlateSelected"), None)  # shown once
+        assert len(S.notifications) == 1
+    finally:
+        taken.close()
+        cap.on_unload()
+
+
+def test_slicing_and_device_events_never_show_held_notifications(tmp_path, monkeypatch):
+    """They arrive on the slicing worker, network or upload threads, where nothing may touch OrcaSlicer's window."""
+    fake_orca.STATE.reset(storage=str(tmp_path))
+    monkeypatch.setattr(mod.orca.host, "app_info", lambda: {"version": "2.5.1", "orca_mcp_version": "2.5.1-mcp.1"},
+                        raising=False)
+    cap = mod.McpCapability()
+    cap.on_load()  # inside the build: one notice, held
+    try:
+        for name in ("SliceStarted", "SliceGeometryFinished", "GCodeExportStarted", "GCodeExportFinished",
+                     "SlicingJobComplete", "DeviceOnline", "DeviceDiscovered", "UploadStarted", "UploadFinished",
+                     "PrintJobStarted", "PrintStateChanged"):
+            cap.on_lifecycle_event(types.SimpleNamespace(name=name), None)
+        assert S.notifications == []
+        cap.on_lifecycle_event(types.SimpleNamespace(name="PresetSelected"), None)
+        assert [t for _, t in S.notifications] == ["OrcaSlicer MCP: " + mod.IN_BUILD_TEXT]
+    finally:
+        cap.on_unload()
+
+
+def test_the_port_reuse_rule_per_platform():
+    """SO_REUSEADDR off Windows (a restart takes the port back at once); exclusive on Windows (#28)."""
+    import sys
+    assert mod._Server.allow_reuse_address == (sys.platform != "win32")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows binds exclusively and keeps no port busy after a close")
+def test_a_restart_takes_the_port_back_while_an_ai_app_still_holds_a_connection():
+    """Issue #27's trigger: an AI app's connector keeps its connection open; OrcaSlicer quits (its side closes the
+    connection first) and is opened again within a minute. That left the port busy, and the new bind failed with
+    "Address already in use"."""
+    import socket
+    first = mod._Server(("127.0.0.1", 0), mod.http.server.BaseHTTPRequestHandler)
+    port = first.server_address[1]
+    client = socket.create_connection(("127.0.0.1", port), timeout=5)  # the AI app's kept-alive connection
+    conn, _ = first.socket.accept()
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    client.recv(100)
+    conn.close()  # OrcaSlicer quits: its side closes first, the AI app still holds its end
+    first.server_close()
+    second = None
+    try:
+        second = mod._Server(("127.0.0.1", port), mod.http.server.BaseHTTPRequestHandler)  # OrcaSlicer opened again
+        assert second.server_address[1] == port
+    finally:
+        client.close()
+        if second is not None:
+            second.server_close()
+
+
+def test_a_second_orcaslicer_still_cannot_share_a_listening_port():
+    """Taking the port back after a restart must not let a second running OrcaSlicer listen on the same port (#28)."""
+    first = mod._Server(("127.0.0.1", 0), mod.http.server.BaseHTTPRequestHandler)
+    try:
+        with pytest.raises(OSError):
+            mod._Server(("127.0.0.1", first.server_address[1]), mod.http.server.BaseHTTPRequestHandler)
+    finally:
+        first.server_close()
+
+
+def test_a_busy_port_shows_in_the_config_tab_like_the_builds_preferences(tmp_path):
+    """The build's Preferences say "Couldn't start: port N may be in use by another program"; the plugin's Config tab
+    says the same and opens Token and port, where the port is changed."""
+    import socket
+    fake_orca.STATE.reset(storage=str(tmp_path))
+    taken = socket.socket()
+    taken.bind(("127.0.0.1", 0))
+    taken.listen(1)
+    port = taken.getsockname()[1]
+    (tmp_path / "settings.json").write_text(json.dumps({"port": port}))
+    cap = mod.McpCapability()
+    try:
+        cap.on_load()
+        html = cap.get_config_ui()
+        assert "__ERROR__" not in html and "__BUSY__" not in html
+        assert f"ERR = {json.dumps(cap._startup_problem())}" in html and "BUSY = true" in html
+        assert cap._startup_problem().startswith(f"Port {port} may be in use by another program")
+    finally:
+        taken.close()
+        cap.on_unload()
+
+
+def test_a_running_plugin_shows_no_problem_in_the_config_tab(plugin):
+    html = plugin.get_config_ui()
+    assert 'ERR = ""' in html and "BUSY = false" in html
+
+
+def test_only_bind_errors_for_a_taken_port_count_as_busy():
+    import errno
+    assert mod.port_busy(OSError(errno.EADDRINUSE, "Address already in use"))
+    assert mod.port_busy(OSError(10048, "WSAEADDRINUSE"))
+    assert not mod.port_busy(PermissionError("network_socket not granted"))  # OrcaSlicer's permission check
+    assert not mod.port_busy(OSError(errno.ENOENT, "No such file"))
+    assert not mod.port_busy(RuntimeError("needs OrcaSlicer 2.5.0 or later"))
+
+
+def test_a_second_ai_app_is_not_held_up_by_the_first_ones_idle_connection(plugin):
+    """The server takes one connection at a time. An AI app's kept-alive connection left idle made a second app wait
+    until the first app's client dropped it (6 s measured; the connector waits 5 s for a status read). Each reply now
+    closes its connection, as the build serves both at once."""
+    import http.client
+    tok = {"X-Api-Token": plugin._token}
+    port = plugin._service.port
+    a = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        a.request("GET", "/api/v1/plates", headers=tok)
+        r = a.getresponse()
+        r.read()
+        assert r.getheader("Connection") == "close"
+        b = http.client.HTTPConnection("127.0.0.1", port, timeout=10)  # app A keeps its end open
+        t0 = time.monotonic()
+        b.request("GET", "/api/v1/plates", headers=tok)
+        b.getresponse().read()
+        assert time.monotonic() - t0 < 2.0
+        b.close()
+    finally:
+        a.close()
