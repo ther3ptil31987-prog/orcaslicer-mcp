@@ -1,6 +1,6 @@
 {
   "identifier": "maxellis-orcaslicer-mcp",
-  "version": "0.1.32",
+  "version": "0.1.33",
   "name": "OrcaSlicer MCP",
   "description": "Work a running OrcaSlicer with AI: load models, arrange the plate, tune settings, slice, and understand the result through slice breakdowns, setting explanations, and physics checks. Talks to OrcaSlicer on localhost or a host you configure and, for the printer tools, makes read-only requests to your printer; no cloud calls from this server.",
   "category": "developer",
@@ -22,7 +22,7 @@
   "artifacts": {
     "pypi": {
       "packageName": "orcaslicer-mcp",
-      "version": "0.1.32"
+      "version": "0.1.33"
     }
   },
   "deploymentOptions": [
@@ -396,6 +396,10 @@
     {
       "name": "remove_part",
       "description": "Remove one part or negative volume from an object; an object's last solid part can't be removed. Needs the OrcaSlicer MCP build with the parts capability."
+    },
+    {
+      "name": "assign_filament",
+      "description": "Choose the filament (colour) an object, or one part of it, prints with, like Change Filament in the object list; use it for \"make the lid red and the body white\"."
     },
     {
       "name": "add_primitive",
